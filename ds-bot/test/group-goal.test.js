@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { afterRound, loopTurn } from './relay-rows.js'
+import { createTeamPull, createTeamStore, teamActions } from '../src/client/team-core/index.js'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 import { ROOM_WORK_GRACE_MS } from '../src/host/constants.js'
@@ -591,6 +592,37 @@ test('goal-control pauses, resumes, stops and clears a goal', async (t) => {
   const room = saved(host).rooms.r1
   assert.equal(room.goal, undefined)
   assert.equal(room.pastGoals.length, 1)
+})
+
+test('a stale clear refreshes the group goal without replaying the request on its replacement', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  const target = { roomId: 'r1', goalId: goal(host).id }
+  assert.equal((await host.call('goal-control', { ...target, action: 'stop' })).ok, true)
+
+  const requests = []
+  const call = async (endpoint, payload) => {
+    if (endpoint === 'goal-control') requests.push(payload)
+    const response = await host.call(endpoint, payload)
+    if (!response.ok) throw Object.assign(new Error(response.error.message), response.error)
+    return response.value
+  }
+  const storage = { getItem: () => null, setItem() {}, removeItem() {} }
+  const store = createTeamStore({ storage })
+  const { pull } = createTeamPull({ store, storage, call })
+  const after = promise => promise.then(async value => { await pull(); return value })
+  const actions = teamActions({ ...store, call, after })
+  const shown = () => store.roster.getSnapshot().roomsById.r1.goal
+  await pull()
+  assert.equal(shown().id, target.goalId)
+
+  // Another client clears the stopped goal and starts a new one.
+  assert.equal((await host.call('goal-control', { ...target, action: 'clear' })).ok, true)
+  await startGoal(host, { title: 'Replacement' })
+  assert.notEqual(goal(host).id, target.goalId)
+  await assert.rejects(actions.goalControl('r1', target.goalId, 'clear'), { code: 'bot/stale' })
+  assert.equal(shown().id, goal(host).id)
+  assert.deepEqual(requests, [{ ...target, action: 'clear' }])
 })
 
 test('pause with stopWork and stop stop the room\'s work', async (t) => {
